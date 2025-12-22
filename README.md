@@ -169,12 +169,11 @@ Loaded by run.py
 
 📊 Result CSV (result.csv)
 
-The output file must contain the following columns:
+The output file must contain the following columns, in this order:
 
-Column Name
-filename
-actual_label
-predicted_label
+1. `filename` – the image filename (e.g., `01_001.png`)
+2. `actual_label` – the ground-truth writer ID (e.g., `01`)
+3. `predicted_label` – the predicted writer ID for that image (e.g., `03`)
 6️⃣ Constraints & Rules (Must Follow)
 
 ✔ Deep learning models only (CNN, Neural Networks)
