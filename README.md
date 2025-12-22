@@ -1,7 +1,7 @@
 ✍️ Handwriting Writer Identification – Deep Learning Project
 📌 Project Overview
 
-This project focuses on building a deep learning–based handwriting recognition system that can identify who wrote a handwritten document based on image data.
+This project focuses on building a deep learning–based handwriting writer identification system that can identify who wrote a handwritten document based on image data.
 
 The system is designed to support forensic analysis by classifying handwriting samples according to their writer ID, which is embedded in the filename of each image.
 
