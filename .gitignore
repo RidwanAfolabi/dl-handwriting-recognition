@@ -109,3 +109,6 @@ test/*
 
 # Report (binary file)
 report.pdf
+
+# Temporary files
+CLEARANCE/
