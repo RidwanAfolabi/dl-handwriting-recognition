@@ -1,65 +1,118 @@
+# ============================================================================
+# How to run writer identification deployment/evaluation from command line
+# ============================================================================
+# From the project folder:
+#   python run.py
+#
+# Recommended (explicit labels path):
+#   python run.py --model "model.keras" --labels "labels.json" --test_dir "test" --result_csv "result.csv"
+# ============================================================================
+
+"""run.py - Deployment & Evaluation (v2, notebook-independent)
+- Reads test images from a user-specified folder (Windows CPU, no GPU assumed)
+- Loads a saved model (model.keras)
+- Computes average accuracy using labels from filenames (first 2 chars)
+- Writes result.csv with: filename, actual_label, predicted_label
+
+Concept note (explicit):
+- The is trained on *character crops* (64×64×3) extracted from each image. Therefore, to stay consistent, this script includes the same character
+  segmentation pipeline from `notebooks/data_preprocessing_v2.ipynb`, then aggregates character predictions to image-level predictions as in `notebooks/model_training_v2.ipynb`.
+
+Deployment packaging note (explicit):
+- To map model output indices -> writer IDs, this script expects `labels.json` to be present next to the model (or next to this script).
+  `train.py` writes `labels.json` automatically.
 """
-run.py - Deployment Script for Writer Identification (Character-Based)
 
-This script loads the trained model and performs predictions on test images
-using character-level segmentation and aggregation.
+from __future__ import annotations
 
-Requirements:
-- Python 3.11+
-- TensorFlow 2.x (CPU version)
-- OpenCV
-- NumPy
-- Pandas
-
-Usage:
-    python run.py --test_dir <path_to_test_images>
-    python run.py  # Uses default test directory
-"""
-
-import os
-import sys
-import json
 import argparse
+import csv
+import json
+import os
 from pathlib import Path
 
-# Force CPU mode (no GPU required)
-os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+# Force CPU-only (set before importing TensorFlow)
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 
-import cv2
 import numpy as np
-import pandas as pd
-import tensorflow as tf
 from tensorflow import keras
-
-print(f"TensorFlow version: {tf.__version__}")
-print(f"Running on: CPU (as per project requirements)")
+import cv2
 
 
-# =============================================================================
-# CONFIGURATION
-# =============================================================================
-
+# ----------------------------
+# v2 preprocessing constants (match notebooks/data_preprocessing_v2.ipynb)
+# ----------------------------
 CHAR_H = 64
 CHAR_W = 64
+NUM_CHANNELS = 3
+
 MIN_CHAR_WIDTH = 6
 MIN_LINE_HEIGHT = 6
 MIN_WORD_SIZE = 8
+
 NUM_VERTICAL_SPLITS = 3
 
 
-# =============================================================================
-# UTILITY FUNCTIONS
-# =============================================================================
+# ----------------------------
+# Helpers
+# ----------------------------
+def _require_exists(path: str) -> None:
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Not found: {path}")
 
-def list_images(folder):
-    """List all image files in a folder."""
+
+def _list_images(folder: str) -> list[str]:
     p = Path(folder)
     exts = (".png", ".jpg", ".jpeg", ".bmp", ".tiff")
-    return sorted([str(fp) for fp in p.rglob("*") if fp.suffix.lower() in exts])
+    return sorted([str(fp) for fp in p.rglob("*") if fp.is_file() and fp.suffix.lower() in exts])
 
 
-def to_grayscale(img):
-    """Convert image to grayscale if needed."""
+def label_from_filename(filepath: str) -> str:
+    return Path(filepath).name[:2]
+
+
+def _load_labels_list(model_path: str, num_classes: int, labels_path: str | None = None) -> list[str]:
+    """
+    Loads class index -> writer label mapping.
+    """
+    model_dir = os.path.dirname(os.path.abspath(model_path))
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+
+    candidate_paths = (
+        [os.path.abspath(labels_path)]
+        if labels_path
+        else [
+        os.path.join(model_dir, "labels.json"),
+        os.path.join(script_dir, "labels.json"),
+        ]
+    )
+    for p in candidate_paths:
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                labels = json.load(f)
+            labels = [str(x) for x in labels]
+            if len(labels) != num_classes:
+                raise ValueError(
+                    f"{p} contains {len(labels)} labels, but model expects {num_classes} classes."
+                )
+            return labels
+
+    if labels_path:
+        raise FileNotFoundError(
+            f"labels.json not found at: {os.path.abspath(labels_path)}\n"
+            "Fix: pass the correct --labels path (exported by train.py)."
+        )
+
+    raise FileNotFoundError(
+        "labels.json not found (next to model or script).\n"
+        "Fix: either pass --labels labels.json OR copy labels.json next to model.keras."
+    )
+
+
+# ----------------------------
+# v2 segmentation pipeline (from notebooks/data_preprocessing_v2.ipynb)
+# ----------------------------
+def to_grayscale(img: np.ndarray) -> np.ndarray | None:
     if img is None:
         return None
     if len(img.shape) == 3:
@@ -67,47 +120,48 @@ def to_grayscale(img):
     return img
 
 
-def resize_and_normalize_char(ch_img, target_h=CHAR_H, target_w=CHAR_W):
-    """Resize and normalize character image."""
+def resize_and_normalize_char(ch_img: np.ndarray, target_h: int = CHAR_H, target_w: int = CHAR_W) -> np.ndarray:
+    """
+    - center on white background
+    - output float32 in [0,1], shape (H,W,3)
+    IMPORTANT: when input is color from cv2.imread, channel order is BGR..
+    """
+    if ch_img is None:
+        padded = 255 * np.ones((target_h, target_w, 3), dtype=np.uint8)
+        return padded.astype(np.float32) / 255.0
+
     if len(ch_img.shape) == 2:
-        ch = cv2.cvtColor(ch_img, cv2.COLOR_GRAY2RGB)
+        ch = cv2.cvtColor(ch_img, cv2.COLOR_GRAY2BGR)
     else:
         ch = ch_img.copy()
-    
+
     h, w = ch.shape[:2]
     scale = min(target_w / max(1, w), target_h / max(1, h))
     nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
-    
     resized = cv2.resize(ch, (nw, nh), interpolation=cv2.INTER_AREA)
-    
+
     pad_left = (target_w - nw) // 2
     pad_top = (target_h - nh) // 2
     padded = 255 * np.ones((target_h, target_w, 3), dtype=np.uint8)
-    padded[pad_top:pad_top+nh, pad_left:pad_left+nw, :] = resized
-    
+    padded[pad_top : pad_top + nh, pad_left : pad_left + nw, :] = resized
     return padded.astype(np.float32) / 255.0
 
 
-# =============================================================================
-# SEGMENTATION FUNCTIONS
-# =============================================================================
-
-def segment_lines(gray):
-    """Segment image into text lines."""
+def segment_lines(gray: np.ndarray) -> list[tuple[int, int]]:
     h = gray.shape[0]
     _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3))
     closed = cv2.morphologyEx(th, cv2.MORPH_CLOSE, kernel, iterations=1)
-    
+
     proj = np.sum(closed, axis=1)
     if proj.max() == 0:
         return [(0, h)]
-    
+
     thresh = max(1, int(0.03 * proj.max()))
-    lines = []
+    lines: list[tuple[int, int]] = []
     in_line = False
     start = 0
-    
+
     for y, v in enumerate(proj):
         if v > thresh and not in_line:
             in_line = True
@@ -117,52 +171,45 @@ def segment_lines(gray):
             in_line = False
             if end - start >= MIN_LINE_HEIGHT:
                 lines.append((max(0, start - 2), min(h, end + 2)))
-    
+
     if in_line:
         lines.append((start, h))
-    
+
     return lines if lines else [(0, h)]
 
 
-def segment_words_from_line(line_img):
-    """Segment line into words."""
+def segment_words_from_line(line_img: np.ndarray) -> list[np.ndarray]:
     gray = to_grayscale(line_img)
     _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3))
     dilated = cv2.dilate(th, kernel, iterations=1)
-    
     contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    
-    bboxes = []
+
+    bboxes: list[tuple[int, int, int, int]] = []
     for cnt in contours:
         x, y, w, h = cv2.boundingRect(cnt)
         if w < MIN_WORD_SIZE or h < MIN_WORD_SIZE:
             continue
         bboxes.append((x, y, w, h))
-    
+
     bboxes = sorted(bboxes, key=lambda b: b[0])
-    words = [line_img[y:y+h, x:x+w] for (x, y, w, h) in bboxes]
-    
+    words = [line_img[y : y + h, x : x + w] for (x, y, w, h) in bboxes]
     return words if words else [line_img]
 
 
-def segment_chars_from_word(word_img):
-    """Segment word into characters."""
+def segment_chars_from_word(word_img: np.ndarray, min_char_width: int = MIN_CHAR_WIDTH) -> list[np.ndarray]:
     gray = to_grayscale(word_img)
     _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    
     cols = np.sum(th, axis=0)
     if cols.max() == 0:
         return []
-    
+
     thresh = max(1, int(0.05 * cols.max()))
     separators = cols <= thresh
-    
-    chars = []
+
+    chars: list[np.ndarray] = []
     in_char = False
     start = 0
-    
     for i, is_sep in enumerate(separators):
         if not is_sep and not in_char:
             in_char = True
@@ -170,198 +217,194 @@ def segment_chars_from_word(word_img):
         elif is_sep and in_char:
             end = i
             in_char = False
-            if end - start >= MIN_CHAR_WIDTH:
+            if end - start >= min_char_width:
                 chars.append(word_img[:, start:end])
-    
+
     if in_char:
         end = len(separators)
-        if end - start >= MIN_CHAR_WIDTH:
+        if end - start >= min_char_width:
             chars.append(word_img[:, start:end])
-    
+
     return chars
 
 
-def extract_characters_from_image(img):
-    """Extract all characters from an image."""
+def extract_characters_from_image(img: np.ndarray) -> list[np.ndarray]:
     H, W = img.shape[:2]
-    
-    third = W // NUM_VERTICAL_SPLITS
-    patches = [img[:, i*third:(i+1)*third] for i in range(NUM_VERTICAL_SPLITS)]
+
+    # Same "vertical splits" trick as preprocessing v2 (but no augmentation during inference)
+    third = W // NUM_VERTICAL_SPLITS if NUM_VERTICAL_SPLITS > 0 else W
+    if third <= 0:
+        return [resize_and_normalize_char(img)]
+
+    patches = [img[:, i * third : (i + 1) * third] for i in range(NUM_VERTICAL_SPLITS)]
     if W % NUM_VERTICAL_SPLITS != 0:
-        patches[-1] = img[:, (NUM_VERTICAL_SPLITS-1)*third:]
-    
-    all_chars = []
+        patches[-1] = img[:, (NUM_VERTICAL_SPLITS - 1) * third :]
+
+    all_chars: list[np.ndarray] = []
     for patch in patches:
         gray = to_grayscale(patch)
         lines = segment_lines(gray)
-        
+
         for y1, y2 in lines:
             line_img = patch[y1:y2, :]
-            words = segment_words_from_line(line_img)
-            
-            if not words:
-                words = [line_img]
-            
+            words = segment_words_from_line(line_img) or [line_img]
+
             for word in words:
-                chars = segment_chars_from_word(word)
-                
+                chars = segment_chars_from_word(word, MIN_CHAR_WIDTH)
                 if not chars:
-                    ch = resize_and_normalize_char(word)
-                    all_chars.append(ch)
+                    all_chars.append(resize_and_normalize_char(word))
                 else:
                     for c in chars:
-                        ch = resize_and_normalize_char(c)
-                        all_chars.append(ch)
-    
+                        all_chars.append(resize_and_normalize_char(c))
+
     return all_chars
 
 
-# =============================================================================
-# AGGREGATION FUNCTION
-# =============================================================================
-
-def aggregate_predictions(char_probs, method='weighted_mean'):
-    """Aggregate character predictions to image-level."""
+# ----------------------------
+# v2 aggregation (from notebooks/model_training_v2.ipynb)
+# ----------------------------
+def aggregate_char_predictions_weighted_mean(char_probs: np.ndarray, num_classes: int):
+    """Weighted-mean aggregation (conf^2 weights), matching v2 notebook."""
     if len(char_probs) == 0:
-        return 0, 0.0
-    
-    if method == 'weighted_mean':
-        confidences = np.max(char_probs, axis=1)
-        weights = confidences ** 2
-        weights = weights / np.sum(weights)
-        aggregated = np.sum(char_probs * weights[:, np.newaxis], axis=0)
+        return -1, 0.0
+
+    confidences = np.max(char_probs, axis=1)
+    weights = confidences**2
+    denom = float(np.sum(weights))
+    if denom <= 0:
+        weights = np.ones_like(weights) / len(weights)
     else:
-        aggregated = np.mean(char_probs, axis=0)
-    
-    predicted_class = np.argmax(aggregated)
-    confidence = aggregated[predicted_class]
-    
+        weights = weights / denom
+    aggregated_probs = np.sum(char_probs * weights[:, np.newaxis], axis=0)
+
+    predicted_class = int(np.argmax(aggregated_probs))
+    confidence = float(aggregated_probs[predicted_class])
     return predicted_class, confidence
 
 
-# =============================================================================
-# MAIN PREDICTION FUNCTION
-# =============================================================================
+def _write_result_csv(path: str, rows: list[dict]) -> None:
+    fieldnames = ["filename", "actual_label", "predicted_label"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
 
-def predict_image(model, img_path, labels):
-    """Predict writer for a single image."""
-    img = cv2.imread(img_path)
-    if img is None:
-        return "ERROR", 0.0, 0
-    
-    chars = extract_characters_from_image(img)
-    
-    if len(chars) == 0:
-        return "UNKNOWN", 0.0, 0
-    
-    char_array = np.array(chars, dtype=np.float32)
-    char_probs = model.predict(char_array, verbose=0)
-    
-    pred_class, confidence = aggregate_predictions(char_probs)
-    predicted_label = labels[pred_class]
-    
-    return predicted_label, confidence, len(chars)
-
-
-# =============================================================================
-# MAIN FUNCTION
-# =============================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Writer Identification - Run Predictions")
-    parser.add_argument("--test_dir", type=str, default=None)
-    parser.add_argument("--model", type=str, default="model.keras")
-    parser.add_argument("--labels", type=str, default="preprocessed/labels.json")
-    parser.add_argument("--output", type=str, default="result.csv")
-    args = parser.parse_args()
-    
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    
-    model_path = os.path.join(script_dir, args.model) if not os.path.isabs(args.model) else args.model
-    labels_path = os.path.join(script_dir, args.labels) if not os.path.isabs(args.labels) else args.labels
-    output_path = os.path.join(script_dir, args.output) if not os.path.isabs(args.output) else args.output
-    
-    if args.test_dir is None:
-        test_dir = os.path.join(os.path.dirname(script_dir), 'dataset', 'test')
-    else:
-        test_dir = args.test_dir
-    
+    ap = argparse.ArgumentParser(description="Writer Identification - Deployment/Evaluation (v2)")
+    ap.add_argument("--model", default="model.keras", help="Path to model.keras")
+    ap.add_argument("--labels", default="", help="Path to labels.json")
+    ap.add_argument("--test_dir", default="test", help="Folder containing test images")
+    ap.add_argument("--result_csv", default="result.csv", help="Output CSV path")
+    args = ap.parse_args()
+
+    model_path = os.path.abspath(args.model)
+    test_dir = os.path.abspath(args.test_dir)
+    result_csv_path = os.path.abspath(args.result_csv)
+
+    _require_exists(model_path)
+    _require_exists(test_dir)
+
     print("=" * 60)
-    print("WRITER IDENTIFICATION - INFERENCE")
+    print("Writer Identification - Deployment/Evaluation (v2)")
     print("=" * 60)
     print(f"Model: {model_path}")
-    print(f"Labels: {labels_path}")
-    print(f"Test directory: {test_dir}")
-    print(f"Output: {output_path}")
-    print()
-    
-    if not os.path.exists(model_path):
-        print(f"ERROR: Model not found at {model_path}")
-        sys.exit(1)
-    
-    if not os.path.exists(labels_path):
-        print(f"ERROR: Labels not found at {labels_path}")
-        sys.exit(1)
-    
-    if not os.path.exists(test_dir):
-        print(f"ERROR: Test directory not found at {test_dir}")
-        sys.exit(1)
-    
-    print("Loading model...")
-    model = keras.models.load_model(model_path)
-    print(f"  Model loaded: {model.input_shape} -> {model.output_shape}")
-    
-    with open(labels_path, 'r') as f:
-        labels = json.load(f)
-    print(f"  Labels loaded: {len(labels)} writers")
-    
-    test_files = list_images(test_dir)
-    print(f"\nFound {len(test_files)} test images")
-    
-    if len(test_files) == 0:
-        print("No images found. Exiting.")
-        sys.exit(1)
-    
-    print("\nProcessing images...")
-    print("-" * 60)
-    
-    results = []
+    print(f"Test dir: {test_dir}")
+    print(f"Output: {result_csv_path}")
+
+    test_files = _list_images(test_dir)
+    if not test_files:
+        raise FileNotFoundError(f"No images found under: {test_dir}")
+
+    # Load model
+    model = keras.models.load_model(model_path, compile=False)
+    num_classes = int(model.output_shape[-1])
+
+    labels_path = os.path.abspath(args.labels) if str(args.labels).strip() else None
+    if labels_path:
+        _require_exists(labels_path)
+    labels_list = _load_labels_list(model_path=model_path, num_classes=num_classes, labels_path=labels_path)
+    label_to_index = {lab: i for i, lab in enumerate(labels_list)}
+
+    rows: list[dict] = []
     correct = 0
-    total = 0
-    
-    for img_path in test_files:
-        filename = os.path.basename(img_path)
-        actual_label = filename[:2]
-        
-        pred_label, confidence, num_chars = predict_image(model, img_path, labels)
-        
-        is_correct = (pred_label == actual_label)
+
+    print("-" * 60)
+    print(f"Images found: {len(test_files)}")
+    print(f"Model classes: {num_classes}")
+    print(f"Labels source: labels.json ({len(labels_list)} labels)")
+    print("-" * 60)
+
+    processed = 0
+    total = len(test_files)
+
+    # Print ~50 updates total (minimum every 1 image)
+    progress_every = max(1, total // 50)
+
+    print(f"Starting prediction on {total} images...")
+
+    for fp in test_files:
+        filename = os.path.basename(fp)
+        actual_label = label_from_filename(filename)
+
+        if actual_label not in label_to_index:
+            # If this happens, labels.json doesn't match the dataset naming.
+            raise ValueError(
+                f"Actual label '{actual_label}' (from {filename}) not found in labels mapping."
+            )
+        true_class = label_to_index[actual_label]
+
+        img = cv2.imread(fp)
+        if img is None:
+            rows.append(
+                {
+                    "filename": filename,
+                    "actual_label": actual_label,
+                    "predicted_label": "",
+                }
+            )
+            continue
+
+        chars = extract_characters_from_image(img)
+        if not chars:
+            chars = [resize_and_normalize_char(img)]
+
+        X = np.stack(chars, axis=0).astype(np.float32, copy=False)
+        char_probs = model.predict(X, verbose=0)
+
+        pred_class, _confidence = aggregate_char_predictions_weighted_mean(char_probs, num_classes=num_classes)
+        pred_label = labels_list[int(pred_class)] if 0 <= int(pred_class) < len(labels_list) else ""
+        is_correct = int(pred_class) == int(true_class)
         if is_correct:
             correct += 1
-        total += 1
-        
-        status = "✓" if is_correct else "✗"
-        print(f"  {status} {filename}: {pred_label} (actual: {actual_label}, chars: {num_chars})")
-        
-        results.append({
-            'filename': filename,
-            'actual_label': actual_label,
-            'predicted_label': pred_label
-        })
-    
+
+        rows.append(
+            {
+                "filename": filename,
+                "actual_label": actual_label,
+                "predicted_label": pred_label,
+            }
+        )
+
+        processed += 1
+        if (processed % progress_every == 0) or (processed == total):
+            running_acc = (correct / processed) if processed else 0.0
+            print(
+                f"[{processed}/{total}] last={filename} running_acc={running_acc*100:.2f}%",
+                end="\r",
+                flush=True,
+            )
+
+    total = len(test_files)
+    accuracy = (correct / total) if total else 0.0
+
+    _write_result_csv(result_csv_path, rows)
+
     print("-" * 60)
-    df = pd.DataFrame(results)
-    df.to_csv(output_path, index=False)
-    print(f"\n✓ Results saved to: {output_path}")
-    
-    accuracy = correct / total if total > 0 else 0
-    print(f"\n" + "=" * 60)
-    print("SUMMARY")
-    print("=" * 60)
-    print(f"Total images: {total}")
-    print(f"Correct: {correct}")
-    print(f"Accuracy: {accuracy:.4f} ({accuracy*100:.2f}%)")
-    print("=" * 60)
+    print(f"Average accuracy: {accuracy:.4f} ({accuracy * 100:.2f}%)")
+    print(f"Saved: {result_csv_path}")
+    print("Done.")
 
 
 if __name__ == "__main__":
